@@ -69,7 +69,7 @@ with st.sidebar:
         st.subheader("Data")
         rsi_ticker = st.text_input(
             "Ticker", value="^GSPC", key="rsi_ticker",
-            help="Yahoo Finance symbol (e.g. ^GSPC for SPX, ^NDX for Nasdaq-100, SPY for ETF)",
+            help="Ticker symbol (e.g. ^GSPC for SPX, ^NDX for Nasdaq-100, SPY for ETF)",
         )
         rsi_start = st.date_input("Start Date", value=date(2024, 1, 1), key="rsi_start")
         rsi_end   = st.date_input("End Date",   value=date.today(),      key="rsi_end")
@@ -105,7 +105,7 @@ with st.sidebar:
         st.subheader("Data")
         cc_ticker = st.text_input(
             "Ticker", value="^GSPC", key="cc_ticker",
-            help="Yahoo Finance symbol. VIX (^VIX) is used as IV proxy regardless of ticker.",
+            help="Ticker symbol. VIX (^VIX) is used as IV proxy regardless of ticker.",
         )
         cc_start = st.date_input("Start Date", value=date(2020, 1, 1), key="cc_start")
         cc_end   = st.date_input("End Date",   value=date.today(),     key="cc_end")
@@ -331,7 +331,7 @@ if experiment == "RSI Walk-Forward":
         st.stop()
 
     # 1. Load data
-    with st.spinner(f"Fetching {rsi_ticker} daily data from yfinance…"):
+    with st.spinner(f"Fetching {rsi_ticker} daily data from Schwab…"):
         try:
             prices = load_ticker(
                 rsi_ticker,
@@ -521,7 +521,7 @@ elif experiment == "Covered Call":
         st.stop()
 
     # 1. Load underlying + VIX
-    with st.spinner(f"Fetching {cc_ticker} and ^VIX data from yfinance…"):
+    with st.spinner(f"Fetching {cc_ticker} and ^VIX data from Schwab…"):
         try:
             prices = load_ticker(
                 cc_ticker,
@@ -767,7 +767,7 @@ elif experiment == "VIX Regime":
         st.stop()
 
     # 1. Load data
-    with st.spinner(f"Fetching {vr_ticker} and ^VIX from yfinance…"):
+    with st.spinner(f"Fetching {vr_ticker} and ^VIX from Schwab…"):
         try:
             prices = load_ticker(vr_ticker, start=vr_start.strftime("%Y-%m-%d"),
                                  end=vr_end.strftime("%Y-%m-%d"))
@@ -1024,7 +1024,7 @@ elif experiment == "Iron Condor":
         st.stop()
 
     # 1. Load data
-    with st.spinner(f"Fetching {ic_ticker} and ^VIX data from yfinance…"):
+    with st.spinner(f"Fetching {ic_ticker} and ^VIX data from Schwab…"):
         try:
             prices = load_ticker(
                 ic_ticker,
@@ -1309,7 +1309,7 @@ elif experiment == "SKEW Contrarian":
         st.stop()
 
     # 1. Load data
-    with st.spinner(f"Fetching {sk_ticker} and ^SKEW data from yfinance…"):
+    with st.spinner(f"Fetching {sk_ticker} and ^SKEW data from Schwab…"):
         try:
             prices = load_ticker(
                 sk_ticker,

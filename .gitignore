@@ -18,8 +18,9 @@ env/
 .env
 .env.*
 
-# Schwab OAuth token file
+# Schwab OAuth token files
 tokens.json
+tokens.db
 
 # Data / cache
 data/cache/

@@ -27,11 +27,20 @@ Credentials
 
   Copy .env.example → .env and fill in your Schwab Developer Portal credentials.
 
-First-run OAuth
----------------
-  On the first data fetch, schwabdev opens a browser for Schwab OAuth login.
-  After login, a tokens.json file is created at the project root.
-  Subsequent runs load and auto-refresh tokens silently.
+First-run OAuth (stdin flow)
+----------------------------
+  On the first data fetch, the auth URL is printed to the terminal where
+  the server was launched. No browser is opened automatically.
+
+  Steps:
+    1. Copy the printed URL and open it in your browser
+    2. Log in with your Schwab credentials and authorise the app
+    3. You will be redirected to https://127.0.0.1?code=...
+       (the page will show "connection refused" — that is expected)
+    4. Copy the full URL from the browser address bar
+    5. Paste it into the terminal prompt and press Enter
+
+  After that, tokens are saved to tokens.db and auto-refreshed silently.
 """
 
 from __future__ import annotations
@@ -50,7 +59,38 @@ load_dotenv()
 
 _API_KEY    = os.environ.get("SCHWAB_API_KEY", "")
 _APP_SECRET = os.environ.get("SCHWAB_APP_SECRET", "")
-_TOKEN_FILE = "tokens.json"
+_TOKEN_FILE = "~/.schwabdev/tokens.db"
+
+# ---------------------------------------------------------------------------
+# stdin-based OAuth handler — printed to the terminal, no browser auto-open
+# ---------------------------------------------------------------------------
+
+def _stdin_auth(auth_url: str) -> str:
+    """
+    Custom auth handler passed to schwabdev as call_on_auth.
+
+    Prints the Schwab login URL to the terminal and reads the redirected
+    callback URL from stdin. No browser is opened automatically.
+
+    Args:
+        auth_url: The Schwab OAuth authorisation URL to open in a browser.
+
+    Returns:
+        The full redirect URL pasted by the user (contains the auth code).
+    """
+    print("\n" + "=" * 70)
+    print("[Schwab Auth] Authentication required.")
+    print("  1. Open this URL in your browser:\n")
+    print(f"     {auth_url}\n")
+    print("  2. Log in and authorise the app.")
+    print("  3. You will be redirected to https://127.0.0.1?code=...")
+    print('     (The page shows "connection refused" — that is expected.)')
+    print("  4. Copy the full URL from the address bar and paste it below.")
+    print("=" * 70)
+    callback = input("\n[Schwab Auth] Paste the redirect URL here: ").strip()
+    print()
+    return callback
+
 
 # ---------------------------------------------------------------------------
 # Lazy singleton client — only initialised when first needed
@@ -66,7 +106,12 @@ def _get_client():
                 "Copy .env.example → .env and fill in your Schwab Developer Portal credentials."
             )
         from schwabdev import Client
-        _client = Client(_API_KEY, _APP_SECRET, tokens_file=_TOKEN_FILE)
+        _client = Client(
+            _API_KEY,
+            _APP_SECRET,
+            tokens_db=_TOKEN_FILE,
+            call_on_auth=_stdin_auth,
+        )
     return _client
 
 
@@ -77,25 +122,27 @@ def _get_client():
 # Yahoo Finance symbol → Schwab symbol.
 # Symbols NOT in this map that start with "^" will fall back to yfinance.
 _SYMBOL_MAP: dict[str, str] = {
-    "^GSPC": "$SPX.X",
-    "^SPX":  "$SPX.X",
-    "^VIX":  "$VIX.X",
-    "^NDX":  "$NDX.X",
-    "^RUT":  "$RUT.X",
-    "^DJI":  "$DJI.X",
-    "^OEX":  "$OEX.X",
+    "^GSPC": "$SPX",
+    "^SPX":  "$SPX",
+    "^VIX":  "$VIX",
+    "^NDX":  "$NDX",
+    "^RUT":  "$RUT",
+    "^DJI":  "$DJI",
+    "^OEX":  "$OEX",
 }
 
 # yfinance interval string → schwabdev price_history kwargs
+# periodType must be set explicitly — Schwab defaults to "day" which only
+# accepts frequencyType="minute", causing 400 errors for daily/weekly/monthly.
 _FREQ_MAP: dict[str, dict] = {
-    "1d":  dict(frequencyType="daily",   frequency=1),
-    "1wk": dict(frequencyType="weekly",  frequency=1),
-    "1mo": dict(frequencyType="monthly", frequency=1),
-    "1h":  dict(frequencyType="minute",  frequency=60),
-    "30m": dict(frequencyType="minute",  frequency=30),
-    "15m": dict(frequencyType="minute",  frequency=15),
-    "5m":  dict(frequencyType="minute",  frequency=5),
-    "1m":  dict(frequencyType="minute",  frequency=1),
+    "1d":  dict(periodType="year",  frequencyType="daily",   frequency=1),
+    "1wk": dict(periodType="year",  frequencyType="weekly",  frequency=1),
+    "1mo": dict(periodType="year",  frequencyType="monthly", frequency=1),
+    "1h":  dict(periodType="day",   frequencyType="minute",  frequency=60),
+    "30m": dict(periodType="day",   frequencyType="minute",  frequency=30),
+    "15m": dict(periodType="day",   frequencyType="minute",  frequency=15),
+    "5m":  dict(periodType="day",   frequencyType="minute",  frequency=5),
+    "1m":  dict(periodType="day",   frequencyType="minute",  frequency=1),
 }
 
 _INTERVAL_LABEL: dict[str, str] = {
@@ -132,8 +179,8 @@ def _parse_candles(candles: list[dict]) -> pd.DataFrame:
     df = pd.DataFrame(candles)
     df.index = (
         pd.to_datetime(df["datetime"], unit="ms", utc=True)
-        .dt.tz_localize(None)
-        .normalize()
+        .dt.tz_convert(None)
+        .dt.normalize()
     )
     df.index.name = "date"
     df = df[["open", "high", "low", "close", "volume"]].dropna(subset=["close"])
@@ -206,11 +253,15 @@ def load_ticker(
         )
     freq_params = _FREQ_MAP[interval]
 
+    # Schwab API requires dates as milliseconds since epoch
+    start_ms = int(pd.Timestamp(start).timestamp() * 1000)
+    end_ms   = int(pd.Timestamp(end).timestamp() * 1000)
+
     client = _get_client()
     response = client.price_history(
         schwab_symbol,
-        startDate=start,
-        endDate=end,
+        startDate=start_ms,
+        endDate=end_ms,
         **freq_params,
     )
 
