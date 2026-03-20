@@ -1,4 +1,6 @@
 optopsy>=2.0
+schwabdev
+python-dotenv
 ta>=0.11
 pandas>=2.0
 numpy>=1.26

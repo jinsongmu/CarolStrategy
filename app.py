@@ -13,7 +13,7 @@ import plotly.graph_objects as go
 import plotly.express as px
 import streamlit as st
 
-from src.data.yfinance_loader import load_ticker
+from src.data.schwab_loader import load_ticker
 from src.backtest.walk_forward import WalkForwardEngine
 from src.backtest.vix_regime_engine import VIXRegimeEngine
 from src.backtest.iron_condor_engine import IronCondorEngine
