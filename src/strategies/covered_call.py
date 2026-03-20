@@ -11,6 +11,14 @@ Simulates a synthetic covered call position on any ticker:
       - close > strike  → exercised: gain capped at (strike - entry + premium)
       - close ≤ strike  → expired worthless: keep full premium, underlying unchanged
 
+IV Filter (optional)
+---------------------
+  When iv_filter=True, a call is only sold if IV (VIX) on the entry day is
+  above its rolling iv_window-day mean — i.e., IV is picking up relative to
+  recent history. Months where IV is below the rolling mean are skipped:
+  the underlying is held naked with no call written. This concentrates
+  premium collection in higher-IV environments where premiums are richer.
+
 Cost model (same as RSISMAStrategy)
 -------------------------------------
   Exchange fee : 0.10% per option-leg trade action
@@ -45,6 +53,8 @@ def run_covered_call_backtest(
     dte: int = 30,
     fee: float = 0.0010,
     slippage: float = 0.0005,
+    iv_filter: bool = False,
+    iv_window: int = 10,
 ) -> tuple[pd.Series, pd.Series, pd.DataFrame]:
     """
     Run a covered call buy-write backtest.
@@ -57,6 +67,10 @@ def run_covered_call_backtest(
     dte          : Calendar days to expiration for each call. Default 30.
     fee          : Exchange fee fraction per option trade action. Default 0.001.
     slippage     : Slippage fraction per option trade action. Default 0.0005.
+    iv_filter    : If True, only sell a call when VIX > its rolling iv_window-day mean
+                   (IV is picking up). Skipped months hold the underlying naked. Default False.
+    iv_window    : Rolling window (trading days) for the VIX mean used in the IV filter.
+                   Default 10.
 
     Returns
     -------
@@ -76,6 +90,11 @@ def run_covered_call_backtest(
         .reindex(prices.index)
         .ffill()
         .div(100.0)          # VIX is in percentage points; convert to decimal
+    )
+
+    # IV filter: rolling mean of VIX used to judge whether IV is "picking up"
+    vix_rolling_mean = (
+        sigma_series.rolling(window=iv_window, min_periods=1).mean()
     )
 
     cost_per_action = fee + slippage
@@ -161,6 +180,10 @@ def run_covered_call_backtest(
         if date in month_starts and open_call is None:
             if pd.isna(sigma) or sigma <= 0:
                 continue                    # no VIX data; skip this month
+
+            # IV filter: only sell when VIX is above its rolling mean (IV picking up)
+            if iv_filter and sigma <= vix_rolling_mean.iloc[i]:
+                continue                    # IV not elevated; hold underlying naked
 
             T = dte / 365.0
             K = find_delta_strike(S=close, T=T, r=0.0, sigma=sigma, target_delta=delta_target)

@@ -123,6 +123,23 @@ with st.sidebar:
         )
 
         st.divider()
+        st.subheader("IV Filter (optional)")
+        iv_filter = st.toggle(
+            "Sell only when IV is picking up",
+            value=False, key="cc_iv_filter",
+            help=(
+                "When enabled, a call is only written if VIX on the entry day is above "
+                "its rolling mean. Skipped months hold the underlying naked. "
+                "Results are shown alongside the standard covered call for comparison."
+            ),
+        )
+        iv_window = st.slider(
+            "IV rolling window (trading days)", 5, 60, 10, key="cc_iv_window",
+            help="Number of trading days used to compute the VIX rolling mean.",
+            disabled=not iv_filter,
+        )
+
+        st.divider()
         st.subheader("Cost Model")
         cc_fee = st.number_input(
             "Exchange fee per trade (%)", value=0.10, step=0.01, format="%.2f", key="cc_fee"
@@ -529,7 +546,7 @@ elif experiment == "Covered Call":
         f"and ^VIX ({prices.index[0].date()} → {prices.index[-1].date()})"
     )
 
-    # 2. Run backtest
+    # 2. Run backtest(s)
     with st.spinner("Running covered call simulation…"):
         try:
             cc_equity, bnh_equity, trades_df = run_covered_call_backtest(
@@ -539,7 +556,19 @@ elif experiment == "Covered Call":
                 dte=dte,
                 fee=cc_fee / 100,
                 slippage=cc_slip / 100,
+                iv_filter=False,
             )
+            if iv_filter:
+                iv_equity, _, iv_trades_df = run_covered_call_backtest(
+                    prices=prices,
+                    vix=vix,
+                    delta_target=delta_target,
+                    dte=dte,
+                    fee=cc_fee / 100,
+                    slippage=cc_slip / 100,
+                    iv_filter=True,
+                    iv_window=iv_window,
+                )
         except ValueError as exc:
             st.error(str(exc))
             st.stop()
@@ -555,17 +584,29 @@ elif experiment == "Covered Call":
 the long position. Premium collected reduces the cost basis and smooths the equity curve,
 but caps upside whenever the call is exercised (red-shaded months).
 
+**IV-Timed Covered Call** (when enabled) only writes a call when VIX is above its rolling
+mean — i.e., when implied volatility is picking up. Months with low or falling IV are
+skipped, holding the underlying naked. This concentrates selling in higher-premium
+environments and allows more upside capture in calm, low-IV trending markets.
+
 **What to look for:**
 - Higher Sharpe or lower max drawdown for Covered Call → premium income is reducing volatility.
 - Lower total return → the underlying ran past the strike in several cycles, capping gains.
-- The delta annotations (↑/↓) show how Covered Call compares to pure Buy & Hold.
-- A high "Exercised %" means the call delta was too aggressive (too close to ATM).
+- IV-Timed fewer cycles than standard → it skipped low-IV months.
+- IV-Timed higher avg premium per cycle → calls sold only in elevated-IV environments.
+- The delta annotations (↑/↓) show how each strategy compares to pure Buy & Hold.
             """
         )
+
     cc_metrics  = compute_metrics(cc_equity.pct_change().fillna(0),  cc_equity)
     bnh_metrics = compute_metrics(bnh_equity.pct_change().fillna(0), bnh_equity)
 
-    col_bnh, col_cc = st.columns(2)
+    if iv_filter:
+        iv_metrics = compute_metrics(iv_equity.pct_change().fillna(0), iv_equity)
+        col_bnh, col_cc, col_iv = st.columns(3)
+    else:
+        col_bnh, col_cc = st.columns(2)
+
     with col_bnh:
         st.markdown(f"#### 📈 Buy & Hold  *({cc_ticker})*")
         st.metric("Total Return",  _pct(bnh_metrics["total_return"]))
@@ -585,21 +626,57 @@ but caps upside whenever the call is exercised (red-shaded months).
                   delta=_delta_pct(cc_metrics["max_drawdown"], bnh_metrics["max_drawdown"]),
                   delta_color="inverse")
 
+    if iv_filter:
+        with col_iv:
+            st.markdown(f"#### 🎯 IV-Timed CC  *(IV>{iv_window}d mean)*")
+            st.metric("Total Return",  _pct(iv_metrics["total_return"]),
+                      delta=_delta_pct(iv_metrics["total_return"], bnh_metrics["total_return"]))
+            st.metric("CAGR",          _pct(iv_metrics["cagr"]),
+                      delta=_delta_pct(iv_metrics["cagr"], bnh_metrics["cagr"]))
+            st.metric("Sharpe Ratio",  _ratio(iv_metrics["sharpe"]),
+                      delta=_delta_ratio(iv_metrics["sharpe"], bnh_metrics["sharpe"]))
+            st.metric("Max Drawdown",  _pct(iv_metrics["max_drawdown"]),
+                      delta=_delta_pct(iv_metrics["max_drawdown"], bnh_metrics["max_drawdown"]),
+                      delta_color="inverse")
+
     # Option cycle summary metrics
-    if not trades_df.empty:
-        n_expired   = (trades_df["outcome"].str.startswith("expired")).sum()
-        n_exercised = (trades_df["outcome"].str.startswith("exercised")).sum()
-        total_premium = trades_df["premium_collected"].sum()
-        col_a, col_b, col_c = st.columns(3)
-        col_a.metric("Total Cycles", len(trades_df))
-        col_b.metric("Expired Worthless", f"{n_expired} ({n_expired/len(trades_df)*100:.0f}%)")
-        col_c.metric("Exercised", f"{n_exercised} ({n_exercised/len(trades_df)*100:.0f}%)")
+    st.divider()
+    if iv_filter:
+        sum_col1, sum_col2 = st.columns(2)
+        with sum_col1:
+            st.markdown("**Standard CC Cycles**")
+            if not trades_df.empty:
+                n_exp = (trades_df["outcome"].str.startswith("expired")).sum()
+                n_exc = (trades_df["outcome"].str.startswith("exercised")).sum()
+                ca, cb, cc_ = st.columns(3)
+                ca.metric("Total Cycles", len(trades_df))
+                cb.metric("Expired", f"{n_exp} ({n_exp/len(trades_df)*100:.0f}%)")
+                cc_.metric("Exercised", f"{n_exc} ({n_exc/len(trades_df)*100:.0f}%)")
+        with sum_col2:
+            st.markdown("**IV-Timed CC Cycles**")
+            if not iv_trades_df.empty:
+                n_exp_iv = (iv_trades_df["outcome"].str.startswith("expired")).sum()
+                n_exc_iv = (iv_trades_df["outcome"].str.startswith("exercised")).sum()
+                da, db, dc = st.columns(3)
+                da.metric("Total Cycles", len(iv_trades_df))
+                db.metric("Expired", f"{n_exp_iv} ({n_exp_iv/len(iv_trades_df)*100:.0f}%)")
+                dc.metric("Exercised", f"{n_exc_iv} ({n_exc_iv/len(iv_trades_df)*100:.0f}%)")
+                skipped = len(trades_df) - len(iv_trades_df)
+                st.caption(f"↳ {skipped} month(s) skipped — IV was below {iv_window}d rolling mean")
+    else:
+        if not trades_df.empty:
+            n_expired   = (trades_df["outcome"].str.startswith("expired")).sum()
+            n_exercised = (trades_df["outcome"].str.startswith("exercised")).sum()
+            col_a, col_b, col_c = st.columns(3)
+            col_a.metric("Total Cycles", len(trades_df))
+            col_b.metric("Expired Worthless", f"{n_expired} ({n_expired/len(trades_df)*100:.0f}%)")
+            col_c.metric("Exercised", f"{n_exercised} ({n_exercised/len(trades_df)*100:.0f}%)")
 
     # 4. Equity curve
-    st.subheader(f"Equity Curves: Covered Call vs Buy-and-Hold — {cc_ticker}")
+    st.subheader(f"Equity Curves — {cc_ticker}")
     fig_cc = go.Figure()
 
-    # Shade exercised cycles
+    # Shade exercised cycles (standard CC)
     if not trades_df.empty:
         for _, row in trades_df[trades_df["outcome"].str.startswith("exercised")].iterrows():
             fig_cc.add_vrect(
@@ -619,8 +696,19 @@ but caps upside whenever the call is exercised (red-shaded months).
         line=dict(color="#FF8C00", width=2.5),
         hovertemplate="%{x|%Y-%m-%d}  %{y:.4f}<extra>Covered Call</extra>",
     ))
+    if iv_filter:
+        fig_cc.add_trace(go.Scatter(
+            x=iv_equity.index, y=iv_equity.values,
+            name=f"IV-Timed CC (IV>{iv_window}d mean)",
+            line=dict(color="#2CA02C", width=2.5, dash="dash"),
+            hovertemplate="%{x|%Y-%m-%d}  %{y:.4f}<extra>IV-Timed CC</extra>",
+        ))
+
+    title_str = f"Covered Call vs Buy-and-Hold — {cc_ticker}  (Δ={delta_target:.2f}, {dte}d DTE)"
+    if iv_filter:
+        title_str += f"  |  IV-Timed (>{iv_window}d mean)"
     fig_cc.update_layout(
-        title=f"Covered Call vs Buy-and-Hold — {cc_ticker}  (Δ={delta_target:.2f}, {dte}d DTE)",
+        title=title_str,
         xaxis_title="Date", yaxis_title="Equity (1.0 = starting capital)",
         height=520, hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
@@ -629,16 +717,21 @@ but caps upside whenever the call is exercised (red-shaded months).
     )
     st.plotly_chart(fig_cc, use_container_width=True)
     st.caption(
+        "Red shaded regions = months when the standard call was exercised (underlying capped). "
+        "Green dashed line = IV-timed variant (only sells when VIX > rolling mean)."
+        if iv_filter else
         "Red shaded regions = months when the call was exercised (underlying capped). "
         "Premium income is added at each cycle; upside is capped at the strike."
     )
 
     # 5. Trade log
-    st.subheader("Option Cycle Log")
-    if trades_df.empty:
-        st.warning("No completed option cycles in the selected date range.")
-    else:
-        display_df = trades_df.copy()
+    log_tabs = st.tabs(["Standard CC Log", "IV-Timed CC Log"]) if iv_filter else [None]
+
+    def _render_trade_log(df: pd.DataFrame) -> None:
+        if df.empty:
+            st.warning("No completed option cycles in the selected date range.")
+            return
+        display_df = df.copy()
         display_df["premium_collected"] = display_df["premium_collected"].map("{:.4f}".format)
         display_df["cycle_pnl_frac"]    = display_df["cycle_pnl_frac"].map("{:+.4f}".format)
         display_df.columns = [
@@ -646,6 +739,17 @@ but caps upside whenever the call is exercised (red-shaded months).
             "Strike", "Premium Collected", "Outcome", "Cycle P&L (frac)",
         ]
         st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+    if iv_filter:
+        with log_tabs[0]:
+            st.subheader("Standard CC — Option Cycle Log")
+            _render_trade_log(trades_df)
+        with log_tabs[1]:
+            st.subheader("IV-Timed CC — Option Cycle Log")
+            _render_trade_log(iv_trades_df)
+    else:
+        st.subheader("Option Cycle Log")
+        _render_trade_log(trades_df)
 
 # ===========================================================================
 # EXPERIMENT 3 — VIX Regime Switcher
