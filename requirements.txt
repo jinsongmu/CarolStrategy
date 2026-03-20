@@ -1,0 +1,13 @@
+optopsy>=2.0
+ta>=0.11
+pandas>=2.0
+numpy>=1.26
+pyarrow>=14.0
+pyyaml>=6.0
+matplotlib>=3.8
+seaborn>=0.13
+pytest>=8.0
+yfinance>=0.2
+streamlit>=1.35
+plotly>=5.20
+scipy>=1.12
