@@ -23,6 +23,10 @@ from src.strategies.covered_call import run_covered_call_backtest
 from src.strategies.vix_regime import run_vix_regime_backtest, build_regime_series
 from src.strategies.iron_condor import run_iron_condor_backtest
 from src.strategies.skew_contrarian import run_skew_contrarian_backtest, build_zscore_series
+from src.strategies.composite_strategy import run_composite_backtest
+from src.discovery.objective import make_objective
+from src.discovery.runner import DiscoveryRunner
+from src.discovery.search_space import config_summary
 
 # ---------------------------------------------------------------------------
 # Page config  (must be the very first Streamlit call)
@@ -57,7 +61,7 @@ with st.sidebar:
 
     experiment = st.radio(
         "Select Experiment",
-        ["RSI Walk-Forward", "Covered Call", "VIX Regime", "Iron Condor", "SKEW Contrarian"],
+        ["RSI Walk-Forward", "Covered Call", "VIX Regime", "Iron Condor", "SKEW Contrarian", "Strategy Discovery"],
         label_visibility="visible",
     )
     st.divider()
@@ -314,6 +318,90 @@ with st.sidebar:
             type="primary", key="sk_run",
         )
 
+    # ----------------------------------------------------------------
+    # Strategy Discovery config
+    # ----------------------------------------------------------------
+    elif experiment == "Strategy Discovery":
+        st.subheader("Data")
+        disc_ticker = st.text_input(
+            "Ticker", value="^GSPC", key="disc_ticker",
+            help="Underlying to trade. VIX and SKEW are loaded automatically as needed.",
+        )
+        disc_start = st.date_input("Start Date", value=date(2018, 1, 1), key="disc_start")
+        disc_end   = st.date_input("End Date",   value=date.today(),     key="disc_end")
+
+        st.divider()
+        st.subheader("Strategy Type")
+        disc_strategy_type = st.selectbox(
+            "Strategy to discover",
+            ["Equity Long-Only", "VIX Regime", "SKEW Contrarian"],
+            key="disc_type",
+        )
+
+        if disc_strategy_type == "Equity Long-Only":
+            st.caption("Searches indicator combinations + trend/regime filters.")
+            disc_indicators = st.multiselect(
+                "Primary indicators to include",
+                ["RSI", "MACD", "ROC", "BB_PCT", "VWAP", "MFI"],
+                default=["RSI", "MACD", "ROC", "BB_PCT", "VWAP", "MFI"],
+                key="disc_indicators",
+            )
+
+        st.divider()
+        st.subheader("Search Settings")
+        disc_target = st.selectbox(
+            "Optimise for",
+            ["sharpe", "cagr", "total_return"],
+            key="disc_target",
+        )
+        disc_n_trials = st.slider(
+            "Number of trials", 20, 500, 100, step=10, key="disc_n_trials",
+            help="More trials = better search but slower. 100 is usually a good starting point.",
+        )
+        disc_train_pct = st.slider(
+            "Training split (%)", 60, 85, 70, key="disc_train_pct",
+            help="Percentage of data used for in-sample optimisation.",
+        )
+
+        st.divider()
+        st.subheader("Cost Model")
+        disc_fee  = st.number_input(
+            "Fee per trade (%)", value=0.10, step=0.01, format="%.2f", key="disc_fee"
+        )
+        disc_slip = st.number_input(
+            "Slippage per trade (%)", value=0.05, step=0.01, format="%.2f", key="disc_slip"
+        )
+
+        st.divider()
+        st.subheader("Account")
+        disc_initial_capital = st.number_input(
+            "Starting capital ($)", value=100_000, step=10_000,
+            min_value=1_000, format="%d", key="disc_capital",
+            help="Simulated account balance at the start of the backtest.",
+        )
+
+        st.divider()
+        st.subheader("Study")
+        _default_study_name = (
+            f"{disc_ticker.replace('^', '').lower()}"
+            f"_{disc_target}"
+            f"_{date.today().strftime('%Y%m%d')}"
+        )
+        disc_study_name = st.text_input(
+            "Study name", value=_default_study_name, key="disc_study_name",
+            help="Results are saved to data/discovery/<name>.db for resuming.",
+        )
+
+        st.divider()
+        run_disc_btn = st.button(
+            "▶ Run Discovery", use_container_width=True,
+            type="primary", key="disc_run",
+        )
+        load_disc_btn = st.button(
+            "📂 Load Previous Results", use_container_width=True,
+            key="disc_load",
+        )
+
 # ===========================================================================
 # EXPERIMENT 1 — RSI Walk-Forward
 # ===========================================================================
@@ -547,9 +635,12 @@ elif experiment == "Covered Call":
     )
 
     # 2. Run backtest(s)
+    INITIAL_SHARES = 200
+    INITIAL_CASH   = 10_000.0
+
     with st.spinner("Running covered call simulation…"):
         try:
-            cc_equity, bnh_equity, trades_df = run_covered_call_backtest(
+            cc_equity, bnh_equity, trades_df, cash_series = run_covered_call_backtest(
                 prices=prices,
                 vix=vix,
                 delta_target=delta_target,
@@ -557,9 +648,11 @@ elif experiment == "Covered Call":
                 fee=cc_fee / 100,
                 slippage=cc_slip / 100,
                 iv_filter=False,
+                initial_shares=INITIAL_SHARES,
+                initial_cash=INITIAL_CASH,
             )
             if iv_filter:
-                iv_equity, _, iv_trades_df = run_covered_call_backtest(
+                iv_equity, _, iv_trades_df, iv_cash_series = run_covered_call_backtest(
                     prices=prices,
                     vix=vix,
                     delta_target=delta_target,
@@ -568,6 +661,8 @@ elif experiment == "Covered Call":
                     slippage=cc_slip / 100,
                     iv_filter=True,
                     iv_window=iv_window,
+                    initial_shares=INITIAL_SHARES,
+                    initial_cash=INITIAL_CASH,
                 )
         except ValueError as exc:
             st.error(str(exc))
@@ -577,24 +672,30 @@ elif experiment == "Covered Call":
     st.subheader("Performance Comparison")
     with st.expander("How to read these numbers"):
         st.markdown(
-            """
-**Buy & Hold** is the passive baseline — buy the underlying on day one and never trade.
+            f"""
+**Starting position:** {INITIAL_SHARES} shares + **${INITIAL_CASH:,.0f}** cash reserve.
 
-**Covered Call** adds a monthly income layer: each cycle a short OTM call is sold against
-the long position. Premium collected reduces the cost basis and smooths the equity curve,
-but caps upside whenever the call is exercised (red-shaded months).
+**Buy & Hold** is the passive baseline — buy the underlying on day one and never trade.
+Cash stays idle throughout.
+
+**Covered Call** adds a monthly income layer. Each cycle works as follows:
+
+| Event | Cash effect |
+|---|---|
+| Sell call (1st trading day of month) | **Cash increases** — premium × 100 shares (1 contract) received immediately |
+| Expiry: call expires worthless | No change — premium already banked |
+| Expiry: call is exercised | 100 shares delivered at **strike price** (cash in). Re-buy at **market close** only if cash is sufficient — if not, share count stays reduced and no further calls are written until shares ≥ 100 |
 
 **IV-Timed Covered Call** (when enabled) only writes a call when VIX is above its rolling
-mean — i.e., when implied volatility is picking up. Months with low or falling IV are
-skipped, holding the underlying naked. This concentrates selling in higher-premium
-environments and allows more upside capture in calm, low-IV trending markets.
+mean — i.e., when implied volatility is picking up. Skipped months hold shares naked.
+This concentrates premium collection into higher-IV environments where premiums are richer.
 
 **What to look for:**
-- Higher Sharpe or lower max drawdown for Covered Call → premium income is reducing volatility.
-- Lower total return → the underlying ran past the strike in several cycles, capping gains.
-- IV-Timed fewer cycles than standard → it skipped low-IV months.
-- IV-Timed higher avg premium per cycle → calls sold only in elevated-IV environments.
-- The delta annotations (↑/↓) show how each strategy compares to pure Buy & Hold.
+- **Cash remaining ↑** vs starting ${INITIAL_CASH:,.0f} → net premium income over the period.
+- **Higher Sharpe or lower max drawdown** → premium income is smoothing the equity curve.
+- **Lower total return** → the underlying ran past the strike repeatedly, capping gains.
+- **IV-Timed: fewer cycles** → months were skipped when IV was low.
+- **IV-Timed: cash remaining higher** → higher average premium per cycle collected.
             """
         )
 
@@ -625,6 +726,9 @@ environments and allows more upside capture in calm, low-IV trending markets.
         st.metric("Max Drawdown",  _pct(cc_metrics["max_drawdown"]),
                   delta=_delta_pct(cc_metrics["max_drawdown"], bnh_metrics["max_drawdown"]),
                   delta_color="inverse")
+        st.metric("Start Cash", f"${INITIAL_CASH:,.2f}")
+        st.metric("End Cash",   f"${cash_series.iloc[-1]:,.2f}",
+                  delta=f"${cash_series.iloc[-1] - INITIAL_CASH:+,.2f}")
 
     if iv_filter:
         with col_iv:
@@ -638,6 +742,9 @@ environments and allows more upside capture in calm, low-IV trending markets.
             st.metric("Max Drawdown",  _pct(iv_metrics["max_drawdown"]),
                       delta=_delta_pct(iv_metrics["max_drawdown"], bnh_metrics["max_drawdown"]),
                       delta_color="inverse")
+            st.metric("Start Cash", f"${INITIAL_CASH:,.2f}")
+            st.metric("End Cash",   f"${iv_cash_series.iloc[-1]:,.2f}",
+                      delta=f"${iv_cash_series.iloc[-1] - INITIAL_CASH:+,.2f}")
 
     # Option cycle summary metrics
     st.divider()
@@ -732,11 +839,14 @@ environments and allows more upside capture in calm, low-IV trending markets.
             st.warning("No completed option cycles in the selected date range.")
             return
         display_df = df.copy()
-        display_df["premium_collected"] = display_df["premium_collected"].map("{:.4f}".format)
+        display_df["premium_collected"] = display_df["premium_collected"].map("${:.4f}".format)
+        display_df["premium_usd"]       = display_df["premium_usd"].map("${:,.2f}".format)
+        display_df["cycle_pnl_usd"]     = display_df["cycle_pnl_usd"].map("${:+,.2f}".format)
         display_df["cycle_pnl_frac"]    = display_df["cycle_pnl_frac"].map("{:+.4f}".format)
         display_df.columns = [
-            "Entry Date", "Expiry Date", "Underlying Entry",
-            "Strike", "Premium Collected", "Outcome", "Cycle P&L (frac)",
+            "Entry Date", "Expiry Date", "Underlying Entry", "Strike",
+            "Premium/Share", "Premium Total", "Outcome",
+            "Cycle P&L ($)", "Cycle P&L (%)",
         ]
         st.dataframe(display_df, use_container_width=True, hide_index=True)
 
@@ -1650,3 +1760,419 @@ never seen. The test segments are stitched into one continuous equity curve.
         "Orange shaded regions = OOS blind-test windows. "
         "Walk-forward curve uses Z-score parameters trained on prior data only."
     )
+
+# ===========================================================================
+# EXPERIMENT 6 — Strategy Discovery
+# ===========================================================================
+if experiment == "Strategy Discovery":
+    st.title("Strategy Discovery")
+    st.caption(
+        "Bayesian search (Optuna TPE) over indicator combinations and parameters. "
+        "Fast train/test split evaluation — use Walk-Forward on top strategies for robust validation."
+    )
+
+    if not run_disc_btn and not load_disc_btn:
+        st.info(
+            "Configure the search in the sidebar, then click **▶ Run Discovery** "
+            "to start a new search or **📂 Load Previous Results** to view a saved study."
+        )
+        st.stop()
+
+    # -------------------------------------------------------------------
+    # 1. Load market data
+    # -------------------------------------------------------------------
+    with st.spinner(f"Fetching {disc_ticker} data…"):
+        try:
+            prices = load_ticker(
+                disc_ticker,
+                start=disc_start.strftime("%Y-%m-%d"),
+                end=disc_end.strftime("%Y-%m-%d"),
+            )
+        except Exception as exc:
+            st.error(f"Failed to load {disc_ticker}: {exc}")
+            st.stop()
+
+    vix_data = None
+    skew_data = None
+
+    needs_vix  = disc_strategy_type in ("VIX Regime",) or (
+        disc_strategy_type == "Equity Long-Only"
+    )
+    needs_skew = disc_strategy_type == "SKEW Contrarian"
+
+    if needs_vix:
+        with st.spinner("Fetching ^VIX…"):
+            try:
+                vix_data = load_ticker(
+                    "^VIX",
+                    start=disc_start.strftime("%Y-%m-%d"),
+                    end=disc_end.strftime("%Y-%m-%d"),
+                )
+            except Exception as exc:
+                st.warning(f"Could not load VIX: {exc}. VIX_THRESHOLD regime filter will be skipped.")
+
+    if needs_skew:
+        with st.spinner("Fetching ^SKEW…"):
+            try:
+                skew_data = load_ticker(
+                    "^SKEW",
+                    start=disc_start.strftime("%Y-%m-%d"),
+                    end=disc_end.strftime("%Y-%m-%d"),
+                )
+            except Exception as exc:
+                st.error(f"Could not load SKEW data: {exc}")
+                st.stop()
+
+    st.success(
+        f"Loaded **{len(prices):,} trading days** "
+        f"({prices.index[0].date()} → {prices.index[-1].date()})"
+    )
+
+    # -------------------------------------------------------------------
+    # 2. Map UI strategy type → internal type string
+    # -------------------------------------------------------------------
+    _type_map = {
+        "Equity Long-Only": "equity",
+        "VIX Regime": "vix",
+        "SKEW Contrarian": "skew",
+    }
+    strategy_type_key = _type_map[disc_strategy_type]
+
+    allowed_inds = disc_indicators if disc_strategy_type == "Equity Long-Only" else None
+
+    runner = DiscoveryRunner(study_name=disc_study_name)
+
+    # -------------------------------------------------------------------
+    # 3. Load only (no new trials)
+    # -------------------------------------------------------------------
+    if load_disc_btn and not run_disc_btn:
+        study = runner.load_existing()
+        if study is None:
+            st.error(f"No saved study found for name **{disc_study_name}**.")
+            st.stop()
+        n_done = runner.n_completed()
+        st.info(f"Loaded study **{disc_study_name}** — {n_done} completed trials.")
+
+    # -------------------------------------------------------------------
+    # 4. Run search
+    # -------------------------------------------------------------------
+    if run_disc_btn:
+        objective_fn = make_objective(
+            strategy_type=strategy_type_key,
+            prices=prices,
+            vix=vix_data,
+            skew=skew_data,
+            train_ratio=disc_train_pct / 100,
+            target_metric=disc_target,
+            fee=disc_fee / 100,
+            slippage=disc_slip / 100,
+            allowed_indicators=allowed_inds,
+        )
+
+        progress_bar = st.progress(0, text="Starting discovery…")
+
+        def _disc_progress(completed: int, total: int) -> None:
+            frac = min(completed / max(total, 1), 1.0)
+            progress_bar.progress(frac, text=f"Trial {completed} / {total}…")
+
+        with st.spinner("Running strategy discovery…"):
+            runner.run(
+                objective_fn=objective_fn,
+                n_trials=disc_n_trials,
+                n_jobs=1,
+                progress_callback=_disc_progress,
+            )
+
+        progress_bar.progress(1.0, text=f"Done — {disc_n_trials} trials completed.")
+        st.success(f"Search complete! Results saved to **data/discovery/{disc_study_name}.db**")
+
+    # -------------------------------------------------------------------
+    # 5. Leaderboard
+    # -------------------------------------------------------------------
+    leaderboard_df = runner.get_top_k_df(k=200)
+
+    if leaderboard_df.empty:
+        st.warning("No completed trials yet.")
+        st.stop()
+
+    st.subheader("Top Strategies — Leaderboard")
+
+    # Build a grouped leaderboard: one row per unique-metrics group.
+    # The "Strategies" column lists every variant that produced identical metrics.
+    raw_rows = runner.get_top_k(k=200)
+
+    def _fmt_pct(v):
+        return f"{v * 100:.2f}%" if v == v else "—"
+    def _fmt_ratio(v):
+        return f"{v:.3f}" if (v == v and v < 1e8) else ("∞" if v >= 1e8 else "—")
+    def _fmt_dollar(v):
+        return f"${v:,.0f}"
+    def _fmt_int(v):
+        return int(v) if v == v else 0
+
+    # Collapse rows into one entry per group
+    groups: dict[int, list[dict]] = {}
+    for row in raw_rows:
+        groups.setdefault(row["group"], []).append(row)
+
+    collapsed = []
+    for group_id, members in groups.items():
+        best = members[0]  # already sorted best-first within each group
+        end_balance = disc_initial_capital * (1 + best.get("oos_total_return", 0))
+        max_dd_dollar = disc_initial_capital * best.get("oos_max_drawdown", 0)
+        strategies_str = "\n".join(f"• {m['summary']}" for m in members)
+        collapsed.append({
+            "Group": group_id,
+            "Variants": len(members),
+            "Strategies": strategies_str,
+            "OOS End Balance": _fmt_dollar(end_balance),
+            "OOS Sharpe": _fmt_ratio(best.get("oos_sharpe", float("nan"))),
+            "OOS CAGR": _fmt_pct(best.get("oos_cagr", float("nan"))),
+            "OOS Return": _fmt_pct(best.get("oos_total_return", float("nan"))),
+            "OOS Max DD": _fmt_pct(best.get("oos_max_drawdown", float("nan"))),
+            "OOS Max DD ($)": _fmt_dollar(max_dd_dollar),
+            "OOS Win Rate": _fmt_pct(best.get("oos_win_rate", float("nan"))),
+            "OOS PF": _fmt_ratio(best.get("oos_profit_factor", float("nan"))),
+            "# Trades": _fmt_int(best.get("oos_num_trades", float("nan"))),
+            "IS Score": _fmt_ratio(best.get("is_score", float("nan"))),
+            "OOS Score": _fmt_ratio(best.get("value", float("nan"))),
+        })
+
+    display_df = pd.DataFrame(collapsed).set_index("Group")
+    st.dataframe(
+        display_df,
+        use_container_width=True,
+        column_config={
+            "Strategies": st.column_config.TextColumn("Strategies", width="large"),
+            "Variants": st.column_config.NumberColumn("Variants", help="Number of distinct configs with identical metrics"),
+        },
+    )
+
+    with st.expander("📖 Metrics Guide — what do these numbers mean?"):
+        st.markdown("""
+**OOS = Out-of-Sample** — all metrics below are computed on the held-out test slice the strategy never saw during parameter search. Higher OOS scores mean the strategy generalises well, not just that it fit historical data.
+
+---
+
+#### OOS Sharpe
+Annualised return divided by annualised volatility `(mean / std × √252)`. Measures return per unit of risk.
+
+| Range | Interpretation |
+|-------|---------------|
+| < 0 | Loses money on average |
+| 0 – 0.5 | Weak |
+| 0.5 – 1.0 | Acceptable |
+| 1.0 – 2.0 | Good |
+| > 2.0 | Excellent (rare on genuine OOS data) |
+
+---
+
+#### OOS CAGR
+Compound Annual Growth Rate — the annualised % return if equity grew at a constant rate.
+
+| Range | Interpretation |
+|-------|---------------|
+| < 0% | Strategy lost money |
+| 0 – 5% | Below risk-free rate (not worth the risk) |
+| 5 – 15% | Competitive with passive index funds |
+| 15 – 30% | Strong — warrants deeper validation |
+| > 30% | Exceptional — verify for look-ahead bias |
+
+---
+
+#### OOS Total Return
+Raw cumulative return over the entire OOS period (not annualised). Useful for comparing strategies tested on the same date range.
+
+| Range | Interpretation |
+|-------|---------------|
+| < 0% | Net loss |
+| 0 – 20% | Modest gain |
+| > 20% | Meaningful gain — check how long the OOS period is |
+
+---
+
+#### OOS Max DD (Maximum Drawdown)
+Largest peak-to-trough decline in equity. Shown as a negative percentage. Measures downside risk and how much pain you'd endure holding the strategy.
+
+| Range | Interpretation |
+|-------|---------------|
+| 0 – −5% | Very low risk |
+| −5 – −15% | Moderate — typical for equity strategies |
+| −15 – −30% | High — requires strong risk tolerance |
+| < −30% | Severe — likely not tradeable in practice |
+
+---
+
+#### OOS Win Rate
+Percentage of active trading days (days where position ≠ 0) that closed with a positive return.
+
+| Range | Interpretation |
+|-------|---------------|
+| < 40% | Below average — relies on large wins |
+| 40 – 55% | Typical for trend-following strategies |
+| 55 – 65% | Good |
+| > 65% | Very high — check for overfitting |
+
+---
+
+#### OOS PF (Profit Factor)
+Gross profit divided by gross loss. A value of 2.0 means the strategy made $2 for every $1 it lost.
+
+| Range | Interpretation |
+|-------|---------------|
+| < 1.0 | Overall losing strategy |
+| 1.0 – 1.5 | Marginal |
+| 1.5 – 2.5 | Good |
+| > 2.5 | Excellent |
+| ∞ | No losing days recorded (common on short OOS periods — treat with caution) |
+
+---
+
+#### IS Score
+In-Sample score on the **training slice** using the same target metric (Sharpe by default). Compare against OOS Score: a large IS–OOS gap suggests the strategy was overfit to the training data.
+
+| IS − OOS gap | Interpretation |
+|-------------|---------------|
+| < 0.3 | Low overfitting |
+| 0.3 – 0.8 | Moderate — common, still worth testing |
+| > 0.8 | High overfitting — treat OOS result with scepticism |
+
+---
+
+#### # Trades
+Number of active trading days in the OOS period. Very low counts (< 20) make all other metrics statistically unreliable.
+
+| Count | Interpretation |
+|-------|---------------|
+| < 20 | Too few — metrics are noise |
+| 20 – 100 | Sufficient for rough signal |
+| > 100 | Statistically meaningful |
+""")
+
+    # -------------------------------------------------------------------
+    # 6. Drill-down — equity curve for selected strategy
+    # -------------------------------------------------------------------
+    top_rows = runner.get_top_k(k=200)
+    if top_rows:
+        st.subheader("Equity Curve — Strategy Detail")
+        trial_options = {
+            f"Rank {r['rank']}: {r['summary']} (Trial #{r['trial_number']})": r
+            for r in top_rows
+        }
+        selected_label = st.selectbox(
+            "Select a strategy to visualise",
+            list(trial_options.keys()),
+            key="disc_selected",
+        )
+        selected_row = trial_options[selected_label]
+        selected_config = {
+            k: v for k, v in selected_row.items()
+            if k not in {"rank", "trial_number", "value", "summary"}
+            and not k.startswith("oos_")
+            and not k.startswith("is_")
+        }
+
+        # Re-run full backtest on all data with selected config
+        with st.spinner("Running selected strategy on full data…"):
+            try:
+                if strategy_type_key == "equity":
+                    eq, ret = run_composite_backtest(
+                        prices, selected_config, vix=vix_data,
+                        fee=disc_fee / 100, slippage=disc_slip / 100,
+                        initial_capital=disc_initial_capital,
+                    )
+                elif strategy_type_key == "vix":
+                    eq, ret = run_vix_regime_backtest(
+                        prices, vix_data,
+                        fee=disc_fee / 100, slippage=disc_slip / 100,
+                        **selected_config,
+                    )
+                elif strategy_type_key == "skew":
+                    eq, ret = run_skew_contrarian_backtest(
+                        prices, skew_data,
+                        fee=disc_fee / 100, slippage=disc_slip / 100,
+                        **selected_config,
+                    )
+
+                bnh_ret = prices["close"].pct_change().fillna(0.0)
+                bnh_eq = (1 + bnh_ret).cumprod()
+                full_metrics = compute_metrics(ret, eq)
+
+                # Dollar curves — equity is already normalised (÷ initial_capital),
+                # so multiply back to get the running account balance
+                eq_dollar = eq * disc_initial_capital
+                bnh_dollar = bnh_eq * disc_initial_capital
+
+            except Exception as exc:
+                st.error(f"Could not re-run strategy: {exc}")
+                st.stop()
+
+        end_balance   = disc_initial_capital * (1 + full_metrics["total_return"])
+        bnh_end       = disc_initial_capital * (1 + float(bnh_eq.iloc[-1] - 1))
+        max_dd_dollar = disc_initial_capital * full_metrics["max_drawdown"]
+
+        # Metrics row — returns
+        st.markdown("##### Performance")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Sharpe", _ratio(full_metrics["sharpe"]))
+        c2.metric("CAGR", _pct(full_metrics["cagr"]))
+        c3.metric("Max DD", _pct(full_metrics["max_drawdown"]))
+        c4.metric("Total Return", _pct(full_metrics["total_return"]),
+                  delta=_delta_pct(full_metrics["total_return"], float(bnh_eq.iloc[-1] - 1)))
+
+        # Metrics row — dollar balances
+        st.markdown("##### Account Balance")
+        b1, b2, b3, b4 = st.columns(4)
+        b1.metric("Starting Capital", f"${disc_initial_capital:,.0f}")
+        b2.metric("Strategy End Balance", f"${end_balance:,.0f}",
+                  delta=f"${end_balance - disc_initial_capital:+,.0f}")
+        b3.metric("Buy & Hold End Balance", f"${bnh_end:,.0f}",
+                  delta=f"${bnh_end - disc_initial_capital:+,.0f}")
+        b4.metric("Max DD ($)", f"${max_dd_dollar:,.0f}")
+
+        # Split marker
+        split_idx = int(len(prices) * disc_train_pct / 100)
+        split_date = prices.index[split_idx] if split_idx < len(prices) else None
+
+        fig_disc = go.Figure()
+        if split_date:
+            fig_disc.add_vrect(
+                x0=split_date, x1=prices.index[-1],
+                fillcolor="rgba(255,140,0,0.07)", layer="below", line_width=0,
+                annotation_text="OOS", annotation_position="top left",
+            )
+        fig_disc.add_trace(go.Scatter(
+            x=bnh_dollar.index, y=bnh_dollar.values,
+            name="Buy & Hold",
+            line=dict(color="#555", width=1.5, dash="dot"),
+            hovertemplate="%{x|%Y-%m-%d}  $%{y:,.0f}<extra>B&H</extra>",
+        ))
+        fig_disc.add_trace(go.Scatter(
+            x=eq_dollar.index, y=eq_dollar.values,
+            name="Selected Strategy",
+            line=dict(color="#2E86AB", width=2.5),
+            hovertemplate="%{x|%Y-%m-%d}  $%{y:,.0f}<extra>Strategy</extra>",
+        ))
+        if split_date:
+            fig_disc.add_vline(
+                x=split_date.timestamp() * 1000,
+                line=dict(color="rgba(255,140,0,0.6)", width=2, dash="dash"),
+                annotation_text="Train/Test split",
+            )
+        fig_disc.update_layout(
+            title=f"Selected Strategy vs Buy & Hold — {disc_ticker} (Starting: ${disc_initial_capital:,.0f})",
+            xaxis_title="Date", yaxis_title="Account Balance ($)",
+            height=480, hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            yaxis=dict(tickformat="$,.0f"),
+            margin=dict(l=20, r=20, t=60, b=20),
+        )
+        st.plotly_chart(fig_disc, use_container_width=True)
+        st.caption(
+            "Orange shaded region = OOS test period. "
+            "Strategy was discovered using only the training period (left of dashed line)."
+        )
+
+        # Full parameter breakdown
+        with st.expander("Full Strategy Parameters"):
+            st.json(selected_config)

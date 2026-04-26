@@ -23,10 +23,14 @@ tokens.json
 tokens.db
 
 # Data / cache
-data/cache/
+data/
 *.csv
 *.parquet
 *.h5
+*.db
+
+# Claude Code local settings
+.claude/
 
 # OS
 .DS_Store

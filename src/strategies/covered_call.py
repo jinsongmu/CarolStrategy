@@ -55,28 +55,43 @@ def run_covered_call_backtest(
     slippage: float = 0.0005,
     iv_filter: bool = False,
     iv_window: int = 10,
-) -> tuple[pd.Series, pd.Series, pd.DataFrame]:
+    initial_shares: int = 200,
+    initial_cash: float = 10_000.0,
+) -> tuple[pd.Series, pd.Series, pd.DataFrame, pd.Series]:
     """
     Run a covered call buy-write backtest.
 
     Parameters
     ----------
-    prices       : Daily OHLCV DataFrame indexed by date. Must have 'close'.
-    vix          : Daily ^VIX DataFrame indexed by date. Must have 'close'.
-    delta_target : Target call delta for the short leg (0.10–0.50). Default 0.30.
-    dte          : Calendar days to expiration for each call. Default 30.
-    fee          : Exchange fee fraction per option trade action. Default 0.001.
-    slippage     : Slippage fraction per option trade action. Default 0.0005.
-    iv_filter    : If True, only sell a call when VIX > its rolling iv_window-day mean
-                   (IV is picking up). Skipped months hold the underlying naked. Default False.
-    iv_window    : Rolling window (trading days) for the VIX mean used in the IV filter.
-                   Default 10.
+    prices         : Daily OHLCV DataFrame indexed by date. Must have 'close'.
+    vix            : Daily ^VIX DataFrame indexed by date. Must have 'close'.
+    delta_target   : Target call delta for the short leg (0.10–0.50). Default 0.30.
+    dte            : Calendar days to expiration for each call. Default 30.
+    fee            : Exchange fee fraction per option trade action. Default 0.001.
+    slippage       : Slippage fraction per option trade action. Default 0.0005.
+    iv_filter      : If True, only sell a call when VIX > its rolling iv_window-day mean.
+                     Default False.
+    iv_window      : Rolling window (days) for the VIX mean used in the IV filter. Default 10.
+    initial_shares : Number of shares held at the start. Default 100.
+    initial_cash   : Cash reserve at the start (dollars). Default $10,000.
+
+    Premium handling
+    ----------------
+    One standard contract covers exactly 100 shares regardless of initial_shares.
+    - At call open: premium (× 100) is received immediately into cash.
+    - At expiry (expired): no cash change; premium is already banked.
+    - At expiry (exercised): 100 shares are delivered at the strike price
+      (cash += strike × 100; shares -= 100). The position is re-established only
+      if cash is sufficient (cash -= close × 100 × (1 + cost_per_action);
+      shares += 100). If cash is insufficient, the re-buy is skipped and the
+      share count remains reduced.
 
     Returns
     -------
-    cc_equity  : pd.Series  indexed by date, starts at 1.0
-    bnh_equity : pd.Series  indexed by date, starts at 1.0
-    trades_df  : pd.DataFrame  trade log
+    cc_equity    : pd.Series  normalised total portfolio value (shares × price + cash), starts at 1.0
+    bnh_equity   : pd.Series  buy-and-hold equity (prices / prices[0]), starts at 1.0
+    trades_df    : pd.DataFrame  trade log with dollar P&L per cycle
+    cash_series  : pd.Series  daily cash balance in dollars
     """
     if len(prices) < dte + 5:
         raise ValueError(
@@ -99,32 +114,59 @@ def run_covered_call_backtest(
 
     cost_per_action = fee + slippage
 
-    # Buy-and-hold equity: just normalise close to start at 1.0
-    bnh_equity = prices["close"] / prices["close"].iloc[0]
+    # Buy-and-hold equity: total assets (shares × price + idle cash), same basis as CC
+    _initial_pv = initial_shares * prices["close"].iloc[0] + initial_cash
+    bnh_equity = (initial_shares * prices["close"] + initial_cash) / _initial_pv
     bnh_equity.name = "bnh_equity"
 
     # Identify first trading day of each calendar month
     month_starts = _first_trading_day_of_each_month(prices.index)
 
     # -----------------------------------------------------------------------
-    # Backtest loop
+    # Backtest loop — explicit cash + share tracking
     # -----------------------------------------------------------------------
     open_call: dict | None = None
     trades: list[dict] = []
 
-    # daily_multipliers[i] = factor to apply to rolling equity on day i
-    # Default = underlying daily return (investor holds shares continuously)
     closes = prices["close"].values
-    dates = prices.index
-    n = len(dates)
+    dates  = prices.index
+    n      = len(dates)
 
-    # We track equity as a running product of daily multipliers
-    daily_mult = np.ones(n, dtype=float)
+    # Portfolio state
+    cash   = initial_cash
+    shares = initial_shares
+    CONTRACT_SHARES = 100  # 1 standard option contract always covers 100 shares
 
-    # Underlying daily return (from close to close)
-    # day 0: no prior day → 0% return
-    underlying_returns = np.zeros(n, dtype=float)
-    underlying_returns[1:] = closes[1:] / closes[:-1] - 1.0
+    portfolio_values = np.zeros(n, dtype=float)
+    cash_values      = np.zeros(n, dtype=float)
+
+    def _close_call(close: float, strike: float, entry_close: float,
+                    net_premium_per_share: float, pv_at_open: float,
+                    is_eod: bool = False):
+        """Settle an open call and return (outcome, cycle_pnl_usd, shares_delta, cash_delta)."""
+        nonlocal cash, shares
+
+        if close > strike:
+            # Exercised: deliver 100 shares at strike price
+            shares -= CONTRACT_SHARES
+            cash   += strike * CONTRACT_SHARES          # receive strike proceeds
+
+            # Re-buy only if cash is sufficient; otherwise position stays reduced
+            rebuy_cost = close * CONTRACT_SHARES * (1.0 + cost_per_action)
+            if cash >= rebuy_cost:
+                cash   -= rebuy_cost
+                shares += CONTRACT_SHARES
+                outcome = "exercised (eod)" if is_eod else "exercised"
+            else:
+                outcome = "exercised – no rebuy (eod)" if is_eod else "exercised – no rebuy"
+        else:
+            # Expired: premium already in cash, shares unchanged
+            outcome = "expired (eod)" if is_eod else "expired"
+
+        pv_end        = shares * close + cash
+        cycle_pnl_usd = pv_end - pv_at_open
+        cycle_pnl_frac = cycle_pnl_usd / pv_at_open if pv_at_open else 0.0
+        return outcome, cycle_pnl_usd, cycle_pnl_frac, net_premium_per_share * CONTRACT_SHARES
 
     for i, date in enumerate(dates):
         close = closes[i]
@@ -134,121 +176,110 @@ def run_covered_call_backtest(
         # Check expiry of the open call
         # ----------------------------------------------------------------
         if open_call is not None and date >= open_call["expiry_date"]:
-            strike = open_call["strike"]
-            premium = open_call["net_premium"]          # already net of open cost
-            entry_close = open_call["entry_close"]
-            entry_idx = open_call["entry_idx"]
-
-            if close > strike:
-                # Exercised: underlying shares called away at strike price.
-                # Investor receives strike (not the higher market close).
-                # Re-purchases underlying at close on the same day.
-                # Net P&L vs uncapped: -(close - strike) + premium (premium offsets partial loss)
-                cap_gain = (strike - entry_close) / entry_close      # capped underlying gain
-                premium_contribution = premium / entry_close          # premium as fraction of capital
-                exercise_cost = cost_per_action                       # cost of underlying re-purchase
-                cycle_excess_return = cap_gain + premium_contribution - exercise_cost
-                outcome = "exercised"
-            else:
-                # Expired: keep full premium; underlying held at market price
-                # (underlying return already captured in daily_mult via underlying_returns)
-                cap_gain = None
-                premium_contribution = premium / entry_close
-                exercise_cost = 0.0
-                cycle_excess_return = premium_contribution
-                outcome = "expired"
-
-            # Inject the premium/cap adjustment into the entry day's multiplier
-            # We record it as a one-time adjustment on the expiry day
-            # to avoid re-weighting every day of the cycle
-            daily_mult[i] += cycle_excess_return
-
+            outcome, cycle_pnl_usd, cycle_pnl_frac, premium_usd = _close_call(
+                close=close,
+                strike=open_call["strike"],
+                entry_close=open_call["entry_close"],
+                net_premium_per_share=open_call["net_premium_per_share"],
+                pv_at_open=open_call["pv_at_open"],
+            )
             trades.append({
-                "entry_date": open_call["entry_date"],
-                "expiry_date": date,
-                "underlying_entry": round(entry_close, 2),
-                "strike": round(strike, 2),
-                "premium_collected": round(open_call["net_premium"], 4),
-                "outcome": outcome,
-                "cycle_pnl_frac": round(cycle_excess_return, 6),
+                "entry_date":        open_call["entry_date"],
+                "expiry_date":       date,
+                "underlying_entry":  round(open_call["entry_close"], 2),
+                "strike":            round(open_call["strike"], 2),
+                "premium_collected": round(open_call["net_premium_per_share"], 4),
+                "premium_usd":       round(premium_usd, 2),
+                "outcome":           outcome,
+                "cycle_pnl_usd":     round(cycle_pnl_usd, 2),
+                "cycle_pnl_frac":    round(cycle_pnl_frac, 6),
             })
             open_call = None
 
         # ----------------------------------------------------------------
         # Open a new call on the first trading day of the month
+        # Must hold at least CONTRACT_SHARES to write a covered call
         # ----------------------------------------------------------------
-        if date in month_starts and open_call is None:
+        if date in month_starts and open_call is None and shares >= CONTRACT_SHARES:
             if pd.isna(sigma) or sigma <= 0:
-                continue                    # no VIX data; skip this month
+                pass  # no VIX data; skip
+            elif iv_filter and sigma <= vix_rolling_mean.iloc[i]:
+                pass  # IV not elevated; hold naked
+            else:
+                T = dte / 365.0
+                K = find_delta_strike(S=close, T=T, r=0.0, sigma=sigma,
+                                      target_delta=delta_target)
+                net_premium_per_share = call_price(S=close, K=K, T=T, r=0.0, sigma=sigma) \
+                                        * (1.0 - cost_per_action)
 
-            # IV filter: only sell when VIX is above its rolling mean (IV picking up)
-            if iv_filter and sigma <= vix_rolling_mean.iloc[i]:
-                continue                    # IV not elevated; hold underlying naked
+                # Collect premium for exactly 1 contract (100 shares)
+                cash += net_premium_per_share * CONTRACT_SHARES
 
-            T = dte / 365.0
-            K = find_delta_strike(S=close, T=T, r=0.0, sigma=sigma, target_delta=delta_target)
-            premium_raw = call_price(S=close, K=K, T=T, r=0.0, sigma=sigma)
+                expiry_target = date + pd.Timedelta(days=dte)
+                future        = dates[dates >= expiry_target]
+                expiry_date   = future[0] if len(future) else dates[-1]
 
-            # Deduct open cost from premium actually received
-            net_premium = premium_raw * (1.0 - cost_per_action)
+                open_call = {
+                    "entry_date":            date,
+                    "entry_idx":             i,
+                    "expiry_date":           expiry_date,
+                    "strike":                K,
+                    "net_premium_per_share": net_premium_per_share,
+                    "entry_close":           close,
+                    "pv_at_open":            shares * close + cash,
+                }
 
-            # Expiry = first trading day on or after date + dte calendar days
-            expiry_target = date + pd.Timedelta(days=dte)
-            future = dates[dates >= expiry_target]
-            expiry_date = future[0] if len(future) else dates[-1]
+        portfolio_values[i] = shares * close + cash
+        cash_values[i]      = cash
 
-            open_call = {
-                "entry_date": date,
-                "entry_idx": i,
-                "expiry_date": expiry_date,
-                "strike": K,
-                "net_premium": net_premium,
-                "entry_close": close,
-            }
-
-    # Close any call still open at end of data (treat as expired at last close)
+    # Close any call still open at end of data
     if open_call is not None:
-        close = closes[-1]
-        strike = open_call["strike"]
-        premium = open_call["net_premium"]
-        entry_close = open_call["entry_close"]
-        if close > strike:
-            cap_gain = (strike - entry_close) / entry_close
-            outcome = "exercised (eod)"
-            cycle_excess_return = cap_gain + premium / entry_close - cost_per_action
-        else:
-            outcome = "expired (eod)"
-            cycle_excess_return = premium / entry_close
-        daily_mult[-1] += cycle_excess_return
+        outcome, cycle_pnl_usd, cycle_pnl_frac, premium_usd = _close_call(
+            close=closes[-1],
+            strike=open_call["strike"],
+            entry_close=open_call["entry_close"],
+            net_premium_per_share=open_call["net_premium_per_share"],
+            pv_at_open=open_call["pv_at_open"],
+            is_eod=True,
+        )
+        portfolio_values[-1] = shares * closes[-1] + cash
+        cash_values[-1]      = cash
         trades.append({
-            "entry_date": open_call["entry_date"],
-            "expiry_date": dates[-1],
-            "underlying_entry": round(entry_close, 2),
-            "strike": round(strike, 2),
-            "premium_collected": round(premium, 4),
-            "outcome": outcome,
-            "cycle_pnl_frac": round(cycle_excess_return, 6),
+            "entry_date":        open_call["entry_date"],
+            "expiry_date":       dates[-1],
+            "underlying_entry":  round(open_call["entry_close"], 2),
+            "strike":            round(open_call["strike"], 2),
+            "premium_collected": round(open_call["net_premium_per_share"], 4),
+            "premium_usd":       round(premium_usd, 2),
+            "outcome":           outcome,
+            "cycle_pnl_usd":     round(cycle_pnl_usd, 2),
+            "cycle_pnl_frac":    round(cycle_pnl_frac, 6),
         })
 
     # -----------------------------------------------------------------------
-    # Build equity series
+    # Build output series
     # -----------------------------------------------------------------------
-    # cc investor earns underlying returns every day PLUS the option cycle adjustments
-    cc_daily = underlying_returns + daily_mult - 1.0   # combined daily factor
-    cc_daily[0] = 0.0                                   # day 0: no return
+    initial_pv = initial_shares * closes[0] + initial_cash
 
     cc_equity = pd.Series(
-        (1.0 + cc_daily).cumprod(),
+        portfolio_values / initial_pv,
         index=dates,
         name="cc_equity",
     )
 
-    trades_df = pd.DataFrame(trades) if trades else pd.DataFrame(
-        columns=["entry_date", "expiry_date", "underlying_entry",
-                 "strike", "premium_collected", "outcome", "cycle_pnl_frac"]
+    cash_series = pd.Series(
+        cash_values,
+        index=dates,
+        name="cash",
     )
 
-    return cc_equity, bnh_equity, trades_df
+    trades_df = pd.DataFrame(trades) if trades else pd.DataFrame(
+        columns=["entry_date", "expiry_date", "underlying_entry", "strike",
+                 "premium_collected", "premium_usd", "outcome",
+                 "cycle_pnl_usd", "cycle_pnl_frac"]
+    )
+
+    return cc_equity, bnh_equity, trades_df, cash_series
 
 
 # ---------------------------------------------------------------------------
